@@ -9,7 +9,7 @@ cursor:
 
 结论：**DESIGN-GAP**。源检查能从 `shard.grid` 推出完整 participant 集合。Lowering 本身不删 collective。Lowering 之后的 fidelity 只证明「源里已经出现的 collective 和 localize 还在」，不会重新对照 mesh。因此不能单靠 lowered IR 证明 \(P_{\mathrm{lowered}} = P_{\mathrm{source}}\)。
 
-这个结论已冻结。下一步只做设计，见 `docs/post-lowering-participant-revalidation.md`。不实现，不开 `next_cut`。
+这个结论已冻结。下一步只做设计，见 `docs/design/post-lowering-participant-revalidation.md`。不实现，不开 `next_cut`。
 
 ## 冻结的验证层
 
