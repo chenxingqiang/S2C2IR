@@ -1,0 +1,118 @@
+---
+cursor:
+  subagentId: "bc-3e1a2a39-111e-5e33-a726-d418e70ccb27"
+---
+
+# Collective Participant Completeness — 设计审计
+
+只读。基线 `main@a9ef8a7f0740264169bb5745a01ca60a16db8ecc`。没有改源码、测试、分支或 PR。`can-run-plan` 仍是 `no`，`next_cut` 仍是 `NOT OPENED`。
+
+结论：**DESIGN-GAP**。源检查能从 `shard.grid` 推出完整 participant 集合。Lowering 本身不删 collective。Lowering 之后的 fidelity 只证明「源里已经出现的 collective 和 localize 还在」，不会重新对照 mesh。因此不能单靠 lowered IR 证明 \(P_{\mathrm{lowered}} = P_{\mathrm{source}}\)。
+
+这个结论已冻结。下一步只做设计，见 `docs/post-lowering-participant-revalidation.md`。不实现，不开 `next_cut`。
+
+## 冻结的验证层
+
+| 验证层 | 状态 |
+| --- | --- |
+| Source participant discovery | 已有。`matchCollectiveInstances` |
+| Source participant completeness | 已有。网格 rank 必须齐 |
+| Lowering 保留 collective op | 已有。async 只包 task，sync 只内联和重排 |
+| Lowered participant reconstruction | 缺失。fidelity 不重新推导 rank |
+| Lowered participant completeness | 缺失。有 `s2c2.hb_d_edges` 时不对照网格 |
+| Runtime participant correspondence | 不属于这次静态证明 |
+
+两条边界一起冻结：
+
+- `collective drops a participant` 不是精确的 participant-loss 诊断。它同时表示 anchor 丢失、结果 pack 丢失，以及无 anchor 时某个网格 rank 不齐。
+- `checkLoweredShape` 只在没有 `s2c2.hb_d_edges` 时运行。它不能代替正常 lower 然后 fidelity 的验证。
+
+## 现有实现
+
+v0 collective 只有三个：`shard.all_reduce`、`shard.all_gather`、`shard.reduce_scatter`（`isV0Collective`）。`shard.all_to_all` 报 `all-to-all is v0.1`。`shard.send`、`recv`、`reduce`、`broadcast`、`gather`、`scatter`、`shift`、`update_halo`、`all_slice` 报 `collective is outside distributed semantics v0`。
+
+| 角色 | 符号 | 位置 |
+| --- | --- | --- |
+| 源匹配 | `matchCollectiveInstances` | `lib/Analysis/ExecutionModel/CollectiveDependency.cpp` |
+| 一个 rank 的贡献 | `CollectiveParticipant` | `include/s2c2/ExecutionModel/CollectiveDependency.h` |
+| 一次调用 | `CollectiveInstance`，键是 mesh、callsite、rank | 同上 |
+| 签名 | `signatureOf`：op 名、grid、`grid_axes`、reduction 或 gather/scatter axis、操作数和结果类型 | `CollectiveDependency.cpp` |
+| rank | `ownerRank`：操作数 buffer 的 `stor.localize` rank，不是 collective 上的 rank 属性 | `RankContext.cpp` |
+| mesh 大小 | `meshSizeOf`：`shard.grid` shape 的乘积。动态或空 shape 不算 mesh | 同上，以及 `CheckS2C2HbD.cpp`、`LowerS2C2HbD.cpp` |
+| localize 组 | `checkLocalizeGroups` | `lib/Storage/IR/DistributionCoverage.cpp` |
+| 源检查 | `CheckS2C2HbD::checkFunction` | `lib/Analysis/CheckS2C2HbD/CheckS2C2HbD.cpp` |
+| lowering | `wrapCollective`、`flattenSchedules` | `lib/Analysis/CheckS2C2HbD/LowerS2C2HbD.cpp` |
+| 记下的关系 | `assignAnchors`、`recordEdges`：`s2c2.hb_anchor`、`s2c2.hb_d_localizes`、`s2c2.hb_d_collectives`、`s2c2.hb_d_edges` | 同上 |
+| fidelity | `checkRecorded` 或 `checkLoweredShape`，然后 `checkContribution` | 同上 |
+| host witness | `runModule`：`MPI_Comm_size` 对比 `matchCollectiveInstances` | `tools/s2c2-dist-runtime/s2c2-dist-runtime.cpp` |
+
+Lowering 不改 `grid`、`grid_axes`、`gather_axis`、`scatter_axis`。`mesh > 1` 且 collective 还不在 task 里时，async 用 `wrapCollective` 包一层 `sched.task`。sync 再把 task 内联回原 block。两种路径都不删除 collective op。
+
+## 三个集合
+
+\(P_{\mathrm{source}}(I)\)：网格 \(I\) 的 shape 乘积为 \(N\) 时，每个对齐后的 callsite 要求 \(\{0,\ldots,N-1\}\)。一个 participant 是 `(mesh, callsite, rank)`，并带同一签名、同一输入逻辑对象、同一结果逻辑对象。这个集合不是 IR 属性，只在 `matchCollectiveInstances` 成功时存在。
+
+\(P_{\mathrm{lowered}}(I)\)：lowering 之后仍然存在的 collective 的操作数 rank。fidelity 实际检查的是记下的 anchor 还在，以及每个还在的 collective 自己的 rank 有结果 pack。它不把网格重新展开成 \(\{0,\ldots,N-1\}\)。
+
+\(P_{\mathrm{runtime}}\)：只在跑 `s2c2-dist-runtime` 时存在，等于当时的 `MPI_Comm_size`。它对比的是手里这份 IR 的 participant 数，不是一份单独保存的源集合。没有 NCCL、HCCL、GPU 或 NPU 参与者。
+
+要证明的等式是：对每个实例 \(I\)，\(P_{\mathrm{lowered}}(I) = P_{\mathrm{source}}(I)\)，且每个 rank 恰好对应一个同签名的 collective。\(P_{\mathrm{runtime}} = P_{\mathrm{source}}\) 不是这条证明。
+
+## 现在能静态证明什么
+
+源检查可以证明：每个 `(global, sharding)` 的 localize 组恰好覆盖 `0 .. mesh-1`，没有重复（`missing mesh rank`、`duplicate mesh rank`）。每个 mesh 上各 rank 的 collective 序列等长、签名和逻辑对象按调用顺序一致（`collective instance is missing a rank`、`collective instance call order does not match`、`collective instance mixes logical objects`）。`grid_axes` 必须非空，并且是网格每个轴的一个排列，否则报 `empty grid_axes is not a collective` 或 `rank is outside the mesh`。
+
+Lowering 今天不删这些 op。fidelity 在有 `s2c2.hb_d_edges` 时走 `checkRecorded`：记下的 localize 和 collective id 必须还能找到，源图上的边在 async 用 `reaches`、在 sync 用 `textuallyBefore` 仍然成立。`checkContribution` 只要求每个还在的 collective 自己的 rank 有排在它后面的结果 pack。
+
+因此，源检查通过之后再 lowering，现有实现会把当时存在的 participant op 留住。这不是 lowered IR 自己重新证明了网格完整性。
+
+## 缺口
+
+`CheckS2C2HbDFidelity` 看到 `s2c2.hb_d_edges` 就只用 `checkRecorded`。`checkLoweredShape` 才会按 `0 .. mesh-1` 要求每个 rank 都有 localize、同类型输入 pack、以及这个 collective 的结果 pack。正常的 lower 然后 fidelity 不会走它。
+
+所以：源程序 mesh 为 2，但只有 rank 0 有 `shard.all_reduce`。`--check-s2c2-hb-d` 会报 `collective instance is missing a rank`。若跳过源检查，直接 lower 再 fidelity，rank 1 从未被记成 collective，`checkRecorded` 不会再找它。async 和 sync 都是这样。
+
+另一个映射缺口：participant 的 rank 来自操作数 buffer 的 localize，签名里的 grid 来自 collective 自己的 `grid`。两者没有被要求是同一个 mesh。数值上的 rank 0 可以对上错误的网格。
+
+`collective drops a participant` 同时表示三件不同的事：fidelity 找不到记下的 anchor、某个还在的 collective 没有自己的结果 pack、以及无 anchor 时 `checkLoweredShape` 发现某个网格 rank 不齐。不能把这句诊断当成「源要求的 rank 丢失」的专用结论。
+
+## 场景
+
+| # | 场景 | 现有结果 | 对完整性的意义 |
+| --- | --- | --- | --- |
+| 1 | mesh 2 的 all-reduce，两个 rank 都在 | 源检查和 async/sync fidelity 通过 | \(P_{\mathrm{source}} = P_{\mathrm{lowered}} = \{0,1\}\) 在这条管道上成立 |
+| 2 | all-gather，两个 rank，`gather_axis = 0` | `hb-d-fidelity-collectives.mlir` | 同上，且属性留在原 op 上 |
+| 3 | reduce-scatter，两个 rank，`scatter_axis = 0` | 同文件 | 同上 |
+| 4 | mesh size 1 | lowering 不包 task | 集合是 \(\{0\}\)，不是空集 |
+| 5 | 两个 mesh 各一次完整 all-reduce | `hb-d-fidelity-multi.mlir`、`hb-d-spmd.mlir` | 集合按 mesh 分开 |
+| 6 | 同一 mesh 上两次调用，两个 rank 顺序一致 | `matchCollectiveInstances` 收成两个 instance | 完整性是按 callsite，不是把两次并成一次 |
+| 7 | rank 1 没有自己的 all-reduce，另一个对象的 rank 1 不能填上 | `hb-d-instance-invalid.mlir`，`collective instance is missing a rank` | 源检查能发现缺失 |
+| 8 | localize 组缺一个 rank | `hb-d-invalid.mlir` `@f07`、`hb-d-spmd-invalid.mlir`，`missing mesh rank` | 这是 residency 组，不是 collective op 组 |
+| 9 | 同一组里 rank 重复 | `hb-d-spmd-invalid.mlir`，`duplicate mesh rank` | 源检查拒绝重复 |
+| 10 | 只留下一个 collective，且 fidelity 不先 lowering | `hb-d-lower-invalid.mlir` `@f07_dropped_rank`，走 `checkLoweredShape` | 无 anchor 时会按网格报 `collective drops a participant` |
+| 11 | rank 1 的结果 pack 被拿掉，先 lower 再 fidelity | `hb-d-fidelity-collectives-invalid.mlir` | 证明的是结果 pack 还在，不是网格被重新展开 |
+| 12 | 源里缺 rank 1 的 collective，跳过源检查，lower 后再 fidelity | 当前会通过 | 这是缺口。async 和 sync 一样 |
+
+## 建议的静态规则，不在这次实现
+
+1. Lowering 前用 `matchCollectiveInstances` 得到 \(P_{\mathrm{source}}\)。失败就停，不进入 fidelity。
+2. Lowering 后对同一函数再跑一次匹配，要求每个实例的 rank 集合等于 \(\{0,\ldots,N-1\}\)，签名和输入逻辑对象不变。async 与 sync 用同一条集合检查。顺序证据继续分开：async 用 `reaches`，sync 用 `textuallyBefore`。
+3. collective 的 `grid` 必须等于操作数 localize 的 mesh。这一条现在没有。
+4. `P_runtime` 不参与 2。host MPI 只说明进程数和这份 IR 的匹配结果一致。
+
+诊断分开写，不要再共用 `collective drops a participant`：
+
+- 网格 rank 没有 collective：沿用 `collective instance is missing a rank`
+- localize 缺失或重复：沿用 `missing mesh rank`、`duplicate mesh rank`
+- 结果 pack 缺失：可以留下 `collective drops a participant`，只表示这件事
+- 网格和 localize mesh 不一致：需要新诊断，现有代码没有对应句子
+
+IR 不缺网格和 collective op。缺口是 lowering 之后没有强制再匹配，不是缺一种新类型。只有以后的 pass 会改写 `shard.grid` 时，才需要在 lowering 前把预期 rank 集合单独记成属性。
+
+## 不声称的事
+
+- 不声称 fidelity 单独证明了 participant 完整。
+- 不声称 `reachesOnRank` 或 host OpenMPI 参与了这个证明。
+- 不声称非 0 的 gather/scatter axis、多轴 grid 的设备行为已被证明。axis 只留在 op 上，签名能比较两个 rank 是否一致。
+- 不声称 \(P_{\mathrm{runtime}} = P_{\mathrm{source}}\)。
+- 不打开 `next_cut`，不把这项算进 `a9ef8a7` 的未完成工作。它是下一阶段的设计缺口。
