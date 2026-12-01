@@ -118,11 +118,17 @@ collective instance call order does not match，
       不把 C 插进 orderedSequences 或 orderedRankStreams
       不把 rank 从 observedParticipants 删除
       不把 C 从 observedContributions 删除
-  否则：
-      若同一 membershipKey 的前一次贡献已经定序：
-          把 C 追加到 orderedSequences[membershipKey][rank]
-          orderedSequences 只做同 key 重复调用消歧
-      把 (membershipKey, C) 追加到 orderedRankStreams[grid][rank]
+  否则这个 C 由 lowering 之前的先后关系定位，不按 func.walk 的遇到次序追加：
+      orderedSequences[membershipKey][rank] 放入 C
+      同 key 的第一次已定序贡献也放入，不能因为没有更早的同 key 贡献而漏掉
+      orderedSequences 只做同 key 重复调用消歧
+      orderedRankStreams[grid][rank] 放入 (membershipKey, C)
+      流的先后是记下的程序顺序，不是 walk 顺序
+
+func.walk 只用来发现 collective。
+orderedSequences 和 orderedRankStreams 都按 lowering 之前记下的先后关系排列。
+只有这道证据定不了所需先后，或各 rank 上已经定下的先后互相矛盾，才报调用顺序不清。
+walk 顺序和线性扩展平局不能单独制造这个故障，也不能用来通过它。
 
 对每个 grid：
   用 lowering 之前的顺序证据比较各 rank 的 orderedRankStreams
@@ -140,10 +146,12 @@ collective instance call order does not match，
   不用 |orderedSequences|
   若每个 rank 都有贡献，但次数不同：
       记下 collective instance has an extra participant
-  若同 key 的 orderedSequences 对不齐，或有贡献但定不了序：
+      次数不同本身不是顺序对不齐
+  若已定序的同 key 贡献先后不一致，或有贡献但定不了序：
       记下 collective instance call order does not match
+      序列更长或更短不单独构成这一条
   完整性用 observedParticipants
-  同 key 的第 i 次对应只在 orderedSequences 已经定序时成立
+  同 key 的第 i 次对应只在 orderedSequences 含有每一次已定序贡献时成立
 
 记下的 collective anchor 解不开、重复，或不是双射：
     记下 collective instance anchor does not resolve
@@ -156,11 +164,11 @@ collective instance call order does not match，
 
 三个集合分开。`observedParticipants` 是至少有一次贡献的 rank。participant completeness 只看它。`observedContributions` 是该 key、该 rank 上实际看到的全部 collective，包括定不了序的。次数只用它的长度。`orderedSequences` 只含 lowering 之前已定序的同 key 贡献，只做重复调用消歧。`orderedRankStreams` 才比较跨 key 的顺序。调用顺序无法确定，不等于 participant 缺失，也不等于次数不同。
 
-程序顺序是 lowering 之前记下的 per-rank frontier，只约束 `orderedSequences` 和 `orderedRankStreams`。文本 walk 只有在它已经尊重这份记下的 happens-before 时才能当作这个顺序的实现。sync 的线性扩展只保留已经存在的 per-rank 边。lowering 之后不得重算这份 frontier。lowered IR 里由平局打破得到的文本顺序不是程序顺序，也不是新的 happens-before 边，不能当作 callsite，也不能用来把一个 rank 移出 `observedParticipants`。lowering 可以保留并校验已经记下的顺序证据，不能靠重新分析造出额外的顺序证据。async 把 collective 移进 `sched.task` 后，`func.walk` 仍能看见它；操作数 unpack 可以留在 task 外面，`ownerRank` 不依赖 task 边界；结果对象继续用 `isCollectiveImage` 穿过 `sched.yield`，但结果对象不进入 membershipKey。
+程序顺序是 lowering 之前记下的 per-rank frontier，只约束 `orderedSequences` 和 `orderedRankStreams`。`func.walk` 只发现有哪些 collective。这两份序列按记下的先后关系排列，不按 walk 遇到的次序追加。同 key 的第一次已定序贡献也进入 `orderedSequences`。sync 的线性扩展只保留已经存在的 per-rank 边。lowering 之后不得重算这份 frontier。lowered IR 里由平局打破得到的文本顺序不是程序顺序，也不是新的 happens-before 边，不能当作 callsite，也不能用来把一个 rank 移出 `observedParticipants`。lowering 可以保留并校验已经记下的顺序证据，不能靠重新分析造出额外的顺序证据。async 把 collective 移进 `sched.task` 后，`func.walk` 仍能看见它；操作数 unpack 可以留在 task 外面，`ownerRank` 不依赖 task 边界；结果对象继续用 `isCollectiveImage` 穿过 `sched.yield`，但结果对象不进入 membershipKey。
 
 `P_required` 不从 `orderedSequences` 或 `orderedRankStreams` 归纳。某个 rank 插不进有序序列，它仍然留在 `observedParticipants` 里，它的 collective 仍留在 `observedContributions` 里，不因此变成 missing，也不因此变成 extra。只有 `observedParticipants` 真的少一个有贡献的 rank，才报 `collective instance is missing a rank`。
 
-网格上没有任何 v0 collective 时，重建不发明一次调用。只有 localize、没有 collective，不是 participant 不完整。`s2c2.hb_d_collectives` 非空但一个 collective anchor 解不开时，报 `collective instance anchor does not resolve`。不要报 `collective instance is missing a rank`，也不要报 `collective drops a participant`。每个 rank 仍有别的同 key 贡献时也一样：解不开只说明对应失败。
+网格上没有任何 v0 collective 时，重建不发明一次调用。只有 localize、没有 collective，不是 participant 不完整。anchor 故障单独记下，不用来制造 missing。`s2c2.hb_d_collectives` 里有 id 解不开、重复或不是双射时，记下 `collective instance anchor does not resolve`。若同时某个 rank 的 `observedContributions` 为空，missing 仍按优先级先报，因为那个 rank 确实没有贡献；anchor 故障不是这句 missing 的理由。若 `observedParticipants` 已经齐，只报 `collective instance anchor does not resolve`，不报 missing。
 
 ## 3. Mesh 一致性
 
