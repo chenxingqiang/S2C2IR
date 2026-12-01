@@ -50,13 +50,13 @@ Lowering 不改 `grid`、`grid_axes`、`gather_axis`、`scatter_axis`。`mesh > 
 
 ## 三个集合
 
-\(P_{\mathrm{source}}(I)\)：网格 \(I\) 的 shape 乘积为 \(N\) 时，每个对齐后的 callsite 要求 \(\{0,\ldots,N-1\}\)。一个 participant 是 `(mesh, callsite, rank)`，并带同一签名、同一输入逻辑对象。结果逻辑对象在结果 pack 都在时必须一致；结果 pack 不在不把这个 rank 从集合里拿掉。这个集合不是 IR 属性，只在 `matchCollectiveInstances` 成功时存在。
+\(P_{\mathrm{source}}(I)\)：网格 \(I\) 的 shape 乘积为 \(N\) 时，每个 membershipKey 要求 \(\{0,\ldots,N-1\}\)。这是完整性要求的 rank 集合，不是调用顺序。一个 participant 是 `(mesh, membershipKey, rank)`，并带同一签名、同一输入逻辑对象。结果逻辑对象在结果 pack 都在时必须一致；结果 pack 不在不把这个 rank 从集合里拿掉。这个集合不是 IR 属性，只在 `matchCollectiveInstances` 成功时存在。
 
-\(P_{\mathrm{lowered}}(I)\)：lowering 之后仍然存在的 collective 的操作数 rank。fidelity 实际检查的是记下的 anchor 还在，以及每个还在的 collective 自己的 rank 有结果 pack。它不把网格重新展开成 \(\{0,\ldots,N-1\}\)。
+\(P_{\mathrm{lowered}}\) 在 revalidation 设计里分成两个集合，与 `docs/design/post-lowering-participant-revalidation.md` 相同。`observedParticipants(membershipKey)` 是实际出现 collective 贡献的 rank。participant completeness 只看它是否等于 \(P_{\mathrm{source}}\)。`orderedSequences(membershipKey)` 只用于 callsite 对应、重复实例消歧和调用顺序一致性。lowering 之前的顺序证据不够时，该 rank 仍留在 `observedParticipants`。当时的 fidelity 实际检查的是记下的 anchor 还在，以及每个还在的 collective 自己的 rank 有结果 pack。它不把网格重新展开成 \(\{0,\ldots,N-1\}\)。
 
 \(P_{\mathrm{runtime}}\)：只在跑 `s2c2-dist-runtime` 时存在，等于当时的 `MPI_Comm_size`。它对比的是手里这份 IR 的 participant 数，不是一份单独保存的源集合。没有 NCCL、HCCL、GPU 或 NPU 参与者。
 
-要证明的等式是：对每个实例 \(I\)，\(P_{\mathrm{lowered}}(I) = P_{\mathrm{source}}(I)\)，且每个 rank 恰好对应一个同签名的 collective。\(P_{\mathrm{runtime}} = P_{\mathrm{source}}\) 不是这条证明。
+要证明的等式是：对每个 membershipKey，`observedParticipants = P_source`。调用顺序是否确定不进入这个等式。\(P_{\mathrm{runtime}} = P_{\mathrm{source}}\) 不是这条证明。
 
 ## 现在能静态证明什么
 
@@ -74,7 +74,7 @@ Lowering 今天不删这些 op。fidelity 在有 `s2c2.hb_d_edges` 时走 `check
 
 另一个映射缺口：participant 的 rank 来自操作数 buffer 的 localize，签名里的 grid 来自 collective 自己的 `grid`。两者没有被要求是同一个 mesh。数值上的 rank 0 可以对上错误的网格。
 
-`collective drops a participant` 在当时的实现里同时表示三件不同的事：fidelity 找不到记下的 anchor、某个还在的 collective 没有自己的结果 pack、以及无 anchor 时 `checkLoweredShape` 发现某个网格 rank 不齐。不能把这句诊断当成「源要求的 rank 丢失」的专用结论。revalidation 设计与第 5 节同一优先级：少一个 rank 用 `collective instance is missing a rank`；collective 还在而结果 pack 不在，才用 `collective drops a participant`。
+`collective drops a participant` 在当时的实现里同时表示三件不同的事：fidelity 找不到记下的 anchor、某个还在的 collective 没有自己的结果 pack、以及无 anchor 时 `checkLoweredShape` 发现某个网格 rank 不齐。不能把这句诊断当成「源要求的 rank 丢失」的专用结论。revalidation 设计与第 5 节同一优先级：少一个有贡献的 rank 用 `collective instance is missing a rank`；调用顺序不清不从这个集合删除，报 `collective instance call order does not match`；collective 还在而结果 pack 不在，才用 `collective drops a participant`。
 
 ## 场景
 
@@ -96,14 +96,15 @@ Lowering 今天不删这些 op。fidelity 在有 `s2c2.hb_d_edges` 时走 `check
 ## 建议的静态规则，不在这次实现
 
 1. Lowering 前用 `matchCollectiveInstances` 得到 \(P_{\mathrm{source}}\)。失败就停，不进入 fidelity。
-2. Lowering 后对同一函数再跑一次匹配，要求每个实例的 rank 集合等于 \(\{0,\ldots,N-1\}\)，签名和输入逻辑对象不变。async 与 sync 用同一条集合检查。sync 的顺序证据必须在 lowering 之前记下。lowering 之后的 participant revalidation 不得重算 sync frontier。lowered IR 里的文本平局不得变成新的程序顺序或 happens-before 边。lowering 可以保留并校验已经记下的顺序证据，不能靠重新分析造出额外的顺序证据。async 的顺序仍不使用整图 `reaches`。
+2. Lowering 后对同一函数再跑一次匹配。`observedParticipants(membershipKey)` 是实际有 collective 贡献的 rank，participant completeness 只要求它等于 \(\{0,\ldots,N-1\}\)。签名和输入逻辑对象不变。`orderedSequences` 只排 lowering 之前已有程序顺序的贡献，用于 callsite 对应和调用顺序。顺序证据不够时报 `collective instance call order does not match`，不得把该 rank 从 `observedParticipants` 删除。async 与 sync 用同一条集合检查。sync 的顺序证据必须在 lowering 之前记下。lowering 之后的 participant revalidation 不得重算 sync frontier。lowered IR 里的文本平局不得变成新的程序顺序或 happens-before 边。lowering 可以保留并校验已经记下的顺序证据，不能靠重新分析造出额外的顺序证据。async 的顺序仍不使用整图 `reaches`。
 3. collective 的 `grid` 必须等于操作数 localize 的 mesh。这一条现在没有。
 4. `P_runtime` 不参与 2。host MPI 只说明进程数和这份 IR 的匹配结果一致。
 
-诊断与 `docs/design/post-lowering-participant-revalidation.md` 第 5 节使用同一优先级，只报第一条：mesh 符号不一致，然后 rank 越界，然后 missing，然后 localize 缺失，然后 `duplicate mesh rank`，然后 extra，然后调用顺序，最后才是结果 pack 缺失。不得先报 `duplicate mesh rank` 或 `collective instance call order does not match`，从而盖住 mesh 符号、rank 越界或 missing。
+诊断与 `docs/design/post-lowering-participant-revalidation.md` 第 5 节使用同一优先级，只报第一条：mesh 符号不一致，然后 rank 越界，然后 missing，然后 localize 缺失，然后 `duplicate mesh rank`，然后 extra，然后调用顺序，最后才是结果 pack 缺失。不得先报 `duplicate mesh rank` 或 `collective instance call order does not match`，从而盖住 mesh 符号、rank 越界或 missing。调用顺序无法确定，不得变成假的 missing。
 
-- 网格 rank 没有这次 membershipKey 的 collective：`collective instance is missing a rank`。这个键只有签名和输入逻辑对象，不包含结果 pack。
-- collective 还在、自己的结果 pack 不在：`collective drops a participant`。缺结果 pack 不得先被要求完成 key 对齐才允许报这句，也不得改记成 missing a rank。这不削弱完整性：某个 rank 没有 collective 时，仍然先报 missing a rank。
+- `observedParticipants` 里没有某个 rank，因为该 rank 没有这次 membershipKey 的 collective 贡献：`collective instance is missing a rank`。这个键只有签名和输入逻辑对象，不包含结果 pack，也不包含程序顺序。
+- 顺序证据不够，或 `orderedSequences` 对不齐：`collective instance call order does not match`。该 rank 仍留在 `observedParticipants`。场景 A：rank 0 同一 key 两次 collective，lowering 前无法定序；rank 1 两次有序。两个 rank 都仍是 observed。不得因为 rank 0 插不进有序序列就报 missing a rank。场景 B：某 rank 真的没有对应 collective。仍报 `collective instance is missing a rank`。
+- collective 还在、自己的结果 pack 不在：`collective drops a participant`。缺结果 pack 不得先被要求完成 key 对齐才允许报这句，也不得改记成 missing a rank，也不得把该 rank 移出 `observedParticipants`。某个 rank 没有 collective 时，仍然先报 missing a rank。
 - localize 缺失或重复：沿用 `missing mesh rank`、`duplicate mesh rank`
 - 网格和 localize mesh 不一致：`collective mesh does not match localize mesh`
 
