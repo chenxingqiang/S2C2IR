@@ -7,7 +7,7 @@ cursor:
 
 设计阶段。基线 `main@a9ef8a7f0740264169bb5745a01ca60a16db8ecc`。不改源码、测试、分支或 PR。`can-run-plan` 仍是 `no`，`next_cut` 仍是 `NOT OPENED`。不返工 #418、#419、#421，不改 W0-3/2 apply host。
 
-审计结论已冻结在 `docs/collective-participant-completeness-audit.md`。本文只规定 lowering 之后怎样独立重建并核对 participant，不实现它。
+审计结论已冻结在 `docs/design/collective-participant-completeness-audit.md`。本文只规定 lowering 之后怎样独立重建并核对 participant，不实现它。
 
 ## 要证明的事
 
@@ -33,10 +33,10 @@ P_lowered(instance) = { ownerRank(operand of C) | C 属于这个 instance }
 
 **Op 身份。** `--lower-s2c2-hb-d` 在改写之前调用 `assignAnchors`，给每个 op 一个 `s2c2.hb_anchor`，并把 collective 的 id 写入 `s2c2.hb_d_collectives`。async 的 `wrapCollective` 和 sync 的 `inlineWrapper` / `orderBlock` 都是移动已有 op，属性留在 op 上。fidelity 在 `stripRelation` 之前读这些 id。这是「这个 lowered op 就是那个 source op」的对应。它不是 participant 集合，也不能代替集合。
 
-**Instance 身份。** 同一次调用的键是现在 `keyOf` 已经使用的语义键，不是文本位置：
+**Instance 身份。** 判断一个 rank 有没有这次调用，用 membership key，不是文本位置，也不把结果 pack 算进这个键：
 
 ```text
-key = (signature, inputLogicalObject, resultLogicalObject)
+membershipKey = (signature, inputLogicalObject)
 
 signature = op 名
           + collective 的 grid 符号
@@ -46,9 +46,13 @@ signature = op 名
           + 结果类型
 ```
 
-`inputLogicalObject` 是操作数 buffer 经 `stor.localize` 回到的 global object。`resultLogicalObject` 是同一 rank 上、`isCollectiveImage` 为真的那些 `stor.pack` 的 global object。同一个 collective 的结果 pack 必须回到同一个对象，否则沿用 `collective instance result identity does not match`。
+`inputLogicalObject` 是操作数 buffer 经 `stor.localize` 回到的 global object。`resultLogicalObject` 是同一 rank 上、`isCollectiveImage` 为真的那些 `stor.pack` 的 global object。结果 pack 都在、且回到的对象不一致时，沿用 `collective instance result identity does not match`。结果 pack 不在时，不拿它来做 key 对齐。
 
-同一个 rank 上两个 collective 的 key 相同时，用这个 rank 自己的程序顺序区分 callsite，不用 sync 之后的全局文本顺序。`buildRankOrder` 把同一 rank 的 op 串成 frontier。sync 的 `linearExtension` 保留这些边，所以同一 rank 的相对顺序在重排后还在。不同 rank 可以交错，全局第 i 个 collective 不是 callsite i。
+同一个 rank 上两个 collective 的 membership key 相同时，用这个 rank 自己的程序顺序区分 callsite，不用 sync 之后的全局文本顺序。`buildRankOrder` 在 lowering 之前把同一 rank 的 op 串成 frontier。sync 的 `linearExtension` 只保留这些已经存在的边。不同 rank 可以交错，全局第 i 个 collective 不是 callsite i。
+
+sync 的顺序证据必须在 lowering 之前记下。lowering 之后的 participant revalidation 不得重算 sync frontier。lowered IR 里的文本平局不得变成新的程序顺序或 happens-before 边。lowering 可以保留并校验已经记下的顺序证据，不能靠重新分析造出额外的顺序证据。
+
+同一 rank 上 key 相同的两次 collective，只有该 rank 的程序顺序已经分出先后，才能用这个先后区分 callsite。`sched.concurrent` 的兄弟之间没有这道顺序。没有这道顺序时，不用文本 walk 的下标，也不用 sync 里 `linearExtension` 的平局打破，把它们配成同一次调用。这次失败沿用 `collective instance call order does not match`。这里的意思是该 rank 没有能区分这两次调用的程序顺序。
 
 有 anchor 时，再加一条双射，作为 Fidelity 而不是 Completeness：
 
@@ -64,6 +68,17 @@ signature = op 名
 `revalidateParticipants(func)` 只读 lowered 函数。它不接收源检查留下的 `CollectiveParticipant` 数组。rank 只来自再算一遍 `ownerRank`。
 
 ```text
+先收集，再按第 5 节的同一优先级只报第一条。
+不得先返回 duplicate mesh rank 或
+collective instance call order does not match，
+从而盖住 mesh 符号不一致、rank 越界或 missing。
+
+按 (global, sharding) 把 stor.localize 分组。
+同一组里同一个 rank 出现两次：
+    记下 duplicate mesh rank
+这是第 4 节 Uniqueness 和第 5 节已有的规则，不是一条新诊断。
+此时不返回。
+
 对 func.walk 见到的每个 v0 collective C：
   操作数必须是 stor.unpack，否则
       collective operand is not this rank's local tensor
@@ -71,27 +86,37 @@ signature = op 名
   grid = C 的 grid 符号，N = MeshSize(grid)
   loc  = 该 buffer 的 stor.localize
   若 shardingGrid(loc.sharding) != grid：
-      collective mesh does not match localize mesh
+      记下 collective mesh does not match localize mesh
   若 rank 不在 0 .. N-1：
-      rank is outside the mesh
-  计算 key
-  把 C 按该 rank 的程序顺序追加到 sequence[grid][rank]
+      记下 rank is outside the mesh
+  membershipKey = (signature, inputLogicalObject)
+  结果 pack 不进入 membershipKey
+  若 C 还在，且该 rank 没有 isCollectiveImage 的结果 pack：
+      记下 collective drops a participant
+      不把缺结果 pack 当成 key 没对齐，也不记成 missing a rank
+  若同一 rank 上同一 membershipKey 的另一次调用与 C 之间
+      没有 lowering 之前记下的程序顺序：
+      记下 collective instance call order does not match
+      不用 walk 下标，也不用 sync 平局把它们配成同一次调用
+  否则把 C 按那份已记下的程序顺序追加到 sequence[grid][rank]
 
 对每个出现过 collective 的 grid：
-  对每个 key：
+  对每个 membershipKey：
     present = { r in 0..N-1 | 这个 rank 的序列含该 key }
     若 present 不是整个 0..N-1：
-        collective instance is missing a rank
+        记下 collective instance is missing a rank
     若每个 rank 都有该 key，但次数不同：
-        collective instance has an extra participant
+        记下 collective instance has an extra participant
     若次数相同但该 rank 序列中的顺序不同：
-        collective instance call order does not match
+        记下 collective instance call order does not match
     否则这个 key 的第 i 次出现是一个 instance
         P_lowered = {0..N-1}
         每个 rank 恰好一个 op
+
+按第 5 节优先级发出第一条已记下的故障。
 ```
 
-程序顺序是定义。文本 walk 只有在它已经尊重 per-rank happens-before 时才能当作这个顺序的实现。sync 今天满足这一点。async 把 collective 移进 `sched.task` 后，`func.walk` 仍能看见它；操作数 unpack 可以留在 task 外面，`ownerRank` 不依赖 task 边界；结果对象继续用 `isCollectiveImage` 穿过 `sched.yield`。
+程序顺序是 lowering 之前记下的 per-rank frontier。文本 walk 只有在它已经尊重这份记下的 happens-before 时才能当作这个顺序的实现。sync 的线性扩展只保留已经存在的 per-rank 边。lowering 之后不得重算这份 frontier。lowered IR 里由平局打破得到的文本顺序不是程序顺序，也不是新的 happens-before 边，不能当作 callsite。lowering 可以保留并校验已经记下的顺序证据，不能靠重新分析造出额外的顺序证据。async 把 collective 移进 `sched.task` 后，`func.walk` 仍能看见它；操作数 unpack 可以留在 task 外面，`ownerRank` 不依赖 task 边界；结果对象继续用 `isCollectiveImage` 穿过 `sched.yield`，但结果对象不进入 membershipKey。
 
 `P_required` 不从 `sequence` 里「已经出现的 rank」归纳。某个 rank 的序列是空的，它仍然在 `0 .. N-1` 里，于是 `present` 不是全集。这就是绕过源检查之后仍能拒绝缺 rank 的原因。
 
@@ -109,38 +134,38 @@ RFC §1 把 rank 定义成某一个 mesh 的线性下标。§5 规定 participan
 
 ## 4. 四项规则
 
-Sync 和 async 调用同一个 `revalidateParticipants`。模式只影响顺序证据。sync 用 `textuallyBefore`。async 用来证明同一 participant 顺序的可达，只走该 rank 的 op：`rankOf` 属于另一 rank 的 op 不进入这条路径，跨 rank 的 collective 边不能单独让这次可达成立。`HBGraph::reaches` 做不到这一点。参与者集合不分成两套规则。
+Sync 和 async 调用同一个 `revalidateParticipants`。模式只影响顺序证据。sync 校验的是 lowering 之前记下的顺序是否仍被文本顺序保持，不是在 lowered IR 上重算 frontier。async 用来证明同一 participant 顺序的可达，只走该 rank 的 op：`rankOf` 属于另一 rank 的 op 不进入这条路径，跨 rank 的 collective 边不能单独让这次可达成立。没有 rank 的 op，只有在它就是该 rank 的 frontier 事件时，才能进入这条路径。其他没有 rank 的 op 不能把同一 participant 的两次 collective 证成已排序。`HBGraph::reaches` 做不到这一点。参与者集合不分成两套规则。
 
 | 规则 | 判定 | 不看什么 |
 | --- | --- | --- |
 | Completeness | 每个 instance 的 `P_lowered = P_required(grid)` | 不看源检查留下的 rank 列表 |
 | Uniqueness | 一个 `(grid, key, callsite, rank)` 只有一个 collective。同一 `(global, sharding)` 的 localize 组里一个 rank 只出现一次 | 两个 rank 各有两次相同的 key，是两次调用，不是重复 |
 | No-extra | 没有 `0 .. N-1` 之外的 rank。没有只在部分 rank 上多出来的 key | 网格上多一个没用到的 localize，而没有任何 collective，不算 extra participant |
-| Fidelity | 有 anchor 时，`s2c2.hb_d_collectives` 和现有 collective 双射，且同一个 anchor 不能落在两个 collective 上。sync 的边用 `textuallyBefore`。async 证明同一 participant 的顺序时不走其他 rank。签名从 op 自己读 | 双射不证明集合完整。没有 anchor 时不做双射。整图 `HBGraph::reaches` 不是这条顺序证据 |
+| Fidelity | 有 anchor 时，`s2c2.hb_d_collectives` 和现有 collective 双射，且同一个 anchor 不能落在两个 collective 上。sync 只校验 lowering 之前记下的顺序，不重算 frontier，文本平局不成为新的 happens-before 边。async 证明同一 participant 的顺序时不走其他 rank；没有 rank 的 op 只有作为该 rank 的 frontier 事件才能进入这条路径。签名从 op 自己读 | 双射不证明集合完整。没有 anchor 时不做双射。整图 `HBGraph::reaches` 不是这条顺序证据。lowering 之后重算出来的 frontier 也不是 |
 
-`collective drops a participant` 收窄为：这个 collective op 还在，但它自己的 rank 没有 `isCollectiveImage` 的结果 pack。这是 `checkContribution` 里 `sawResult == false` 的情况。它不表示「网格里某个 rank 没有 collective」。
+`collective instance is missing a rank` 的条件是：这次 membershipKey 上，`0 .. N-1` 里某个 rank 没有 collective。membershipKey 只有 signature 和输入逻辑对象，不包含结果 pack。`collective drops a participant` 的条件是：这个 collective op 还在，但它自己的 rank 没有 `isCollectiveImage` 的结果 pack。collective 还在、自己的结果 pack 不在时，用 `collective drops a participant`。缺结果 pack 不得先被要求完成 key 对齐，才允许报这句，也不得因此改记成 missing a rank。这不削弱完整性：某个 rank 根本没有 collective 时，仍然先报 missing a rank。
 
 ## 5. 诊断矩阵
 
 | 情况 | 句子 | 现在有没有 |
 | --- | --- | --- |
-| `0 .. N-1` 里某个 rank 没有这次 key | `collective instance is missing a rank` | 有。源检查会发。fidelity 的 anchor 路径今天不发 |
+| `0 .. N-1` 里某个 rank 没有这次 membershipKey 的 collective。结果 pack 不参加这个键 | `collective instance is missing a rank` | 有。源检查会发。fidelity 的 anchor 路径今天不发 |
 | 每个 rank 都有这次 key，但某个 rank 次数更多 | `collective instance has an extra participant` | 没有。今天长短不齐一律报 missing |
 | 同一 localize 组里 rank 重复 | `duplicate mesh rank` | 有。只在源检查的 `checkLocalizeGroups` |
 | rank 下标不在该网格内 | `rank is outside the mesh` | 有 |
 | collective grid 和 localize mesh 不是同一个符号 | `collective mesh does not match localize mesh` | 没有 |
-| key 相同但各 rank 的程序顺序不同 | `collective instance call order does not match` | 有。这是顺序，不是成员资格 |
-| collective 还在，自己的结果 pack 没有 | `collective drops a participant` | 有。设计上只保留这个意思 |
+| key 相同但各 rank 的程序顺序不同，或同一 rank 上 key 相同的两次调用之间没有程序顺序 | `collective instance call order does not match` | 有。这是顺序，不是成员资格。这句包括「没有程序顺序」 |
+| collective 还在，自己的 rank 没有 `isCollectiveImage` 的结果 pack。不先要求结果对象 key 对齐 | `collective drops a participant` | 有。设计上只保留这个意思 |
 | 记下的 collective anchor 解不开 | `collective instance is missing a rank` | 今天误用 `collective drops a participant` |
 | 记下的 localize anchor 解不开 | `missing mesh rank` | 今天误用 `collective drops a participant` |
 
-优先级：mesh 符号不一致，然后 rank 越界，然后 localize 重复或缺失，然后 missing，然后 extra，然后调用顺序，最后才是结果 pack 缺失。缺 rank 优先于多一次调用，因为验收的是不完整。
+优先级与第 2 节相同，只报第一条：mesh 符号不一致，然后 rank 越界，然后 missing（`collective instance is missing a rank`），然后 localize 缺失，然后 `duplicate mesh rank`，然后 extra，然后调用顺序，最后才是结果 pack 缺失。不得先报 `duplicate mesh rank` 或 `collective instance call order does not match`，从而盖住 mesh 符号、rank 越界或 missing。缺 rank 优先于多一次调用，也优先于结果 pack 缺失，因为验收的是不完整。collective 还在而结果 pack 不在时，最后这一句才是 `collective drops a participant`。
 
 Runtime 不在矩阵里。`s2c2-dist-runtime` 的 `MPI_Comm_size` 仍然只和它手里那份 IR 的匹配结果比较。
 
 ## 6. 两个现有函数的职责
 
-`checkRecorded` 继续负责三件事：localize 和 collective 的 anchor 还能解析，`s2c2.hb_d_edges` 仍然成立，`checkContribution` 检查每个还在的 collective 自己的结果 pack 和顺序。sync 的边用 `textuallyBefore`。async 里同一 participant 的顺序不使用整图 `HBGraph::reaches`。解析失败时改用矩阵里的句子。它不再把「anchor 都还在」写成 completeness。通过之后调用 `revalidateParticipants`。这次调用才是降低后的完整性证明。
+`checkRecorded` 继续负责 localize 和 collective 的 anchor 还能解析，以及 `s2c2.hb_d_edges` 仍然成立。sync 用 `textuallyBefore` 只校验 lowering 之前记下的边是否仍向前；它不重算 frontier，文本平局也不变成新的 happens-before 边。async 里同一 participant 的顺序不使用整图 `HBGraph::reaches`。解析失败时改用矩阵里的句子。它不再把「anchor 都还在」写成 completeness。完整性分类先于把缺结果 pack 当成少一个 rank。某个 rank 没有 collective 时，先报 `collective instance is missing a rank`，不先报 `collective drops a participant`。collective 还在、只是自己的结果 pack 不在时，报 `collective drops a participant`；这个判定不要求结果对象先完成 key 对齐。membershipKey 不含结果 pack，所以缺 pack 不会把一次完整的 rank 集合改写成 missing。`checkContribution` 仍然是 `collective drops a participant` 的来源，它不负责把缺 pack 提升成缺 rank。
 
 `checkLoweredShape` 不再单独用「函数里某个 rank 有没有任意 localize、有没有一个类型相同的 pack」近似 participant。那个近似会把别的对象上的 pack 算进这个 collective。无 anchor 时也调用同一个 `revalidateParticipants`，所以手写的不完整 IR 得到同一句 missing 诊断。这条路径仍然只证明「这份 IR 自己不完整」。测试正常 lowering 时必须先跑 lower，让 `s2c2.hb_d_edges` 存在，从而走 `checkRecorded` 加重建，而不是走 `checkLoweredShape`。
 
@@ -174,7 +199,7 @@ Runtime 不在矩阵里。`s2c2-dist-runtime` 的 `MPI_Comm_size` 仍然只和�
 
 ## 核对
 
-对照基线 `a9ef8a7` 的 lowering、fidelity，以及 #421 记在 `docs/hb-d-fidelity-review.md` 里的 rank-local HB 审计。只核下面四项。
+对照基线 `a9ef8a7` 的 lowering、fidelity，以及 #421 的 rank-local HB 审计。该审计不在本仓库。只核下面四项。
 
 **A. Anchor 唯一性：需要补一句约束。** `assignAnchors` 给每个 op 一个互异的整数。`wrapCollective` 和 `inlineWrapper` 移动 collective，不复制它，所以当前 lowering 里一个 source collective 的 anchor 仍在那一个 op 上。上面的双射已经要求每个记下的 id 对应一个 collective，每个 collective 有一个记下的 anchor。共用同一个 id 的两个 collective 不能当成同一个 participant 的两份写法；这句原先没有。现有 `anchorsOf` 是 `byId[id] = op`，后遇到的 op 盖住前一个，查找仍像「一个 id 一个 op」。
 
