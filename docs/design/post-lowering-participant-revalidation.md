@@ -5,7 +5,7 @@ cursor:
 
 # Post-Lowering Participant Revalidation — 设计
 
-设计阶段。基线 `main@a9ef8a7f0740264169bb5745a01ca60a16db8ecc`。不改源码、测试、分支或 PR。`can-run-plan` 仍是 `no`，`next_cut` 仍是 `NOT OPENED`。不返工 #418、#419、#421，不改 W0-3/2 apply host。
+设计阶段。基线 `main@a9ef8a7f0740264169bb5745a01ca60a16db8ecc`。本文只改设计文档，不改源码或测试，不实现 `revalidateParticipants`。`can-run-plan` 仍是 `no`，`next_cut` 仍是 `NOT OPENED`。不返工 #418、#419、#421，不改 W0-3/2 apply host。
 
 审计结论已冻结在 `docs/design/collective-participant-completeness-audit.md`。本文只规定 lowering 之后怎样独立重建并核对 participant，不实现它。
 
@@ -122,6 +122,18 @@ observedParticipants 或 observedContributions。此时不返回。
     记下 missing mesh rank
     不记成 collective drops a participant
 
+先判定载体，再收集 collective。
+若有 s2c2.hb_d_edges 但没有 s2c2.hb_d_rank_order：
+    这是顺序证据缺失。需要比序时记下 call order
+若 s2c2.hb_d_rank_order 在，但读不成按 grid/rank 分组的 anchor 对，
+    或组里的 grid、rank 对不上模块里的网格：
+    记下 collective instance rank-order evidence is invalid
+    不记成 call order，也不记成 missing a rank
+    随后的收集不再用这份属性去记 call order
+若其中某个 anchor 解不开或落到两个 op 上：
+    记下 collective instance anchor does not resolve
+    随后的收集不再用这份属性去记 call order
+
 对 func.walk 见到的每个 v0 collective C：
   操作数必须是 stor.unpack，且 ownerRank 能从该 unpack 的 buffer 读出，
   否则记下 collective operand is not this rank's local tensor
@@ -149,7 +161,13 @@ observedParticipants 或 observedContributions。此时不返回。
       记下 collective instance result identity does not match
       不把结果对象写进 membershipKey
       不把 rank 从 observedParticipants 删除
-  若没有 s2c2.hb_d_rank_order，
+  若 s2c2.hb_d_rank_order 在但已判定损坏：
+      不根据这份属性比较先后，也不把损坏改记成 call order
+      不把 C 插进 orderedSequences 或 orderedRankStreams
+  否则若 s2c2.hb_d_rank_order 里的 anchor 已判定解不开：
+      不根据这份属性比较先后，也不把 anchor 失败改记成 call order
+      不把 C 插进 orderedSequences 或 orderedRankStreams
+  否则若没有 s2c2.hb_d_rank_order，
       并且这次比较需要先后
       （同一 rank 同一 key 已有另一次贡献，
         或同一 rank 上已有另一个 key 的贡献）：
@@ -173,23 +191,18 @@ observedParticipants 或 observedContributions。此时不返回。
       orderedRankStreams[grid][rank] 放入 (membershipKey, C)
       流的先后是记下的 rank-local 偏序，不是 walk 顺序
 
-若有 s2c2.hb_d_edges 但没有 s2c2.hb_d_rank_order：
-    这是顺序证据缺失。需要比序时记下 call order
-若 s2c2.hb_d_rank_order 在但读不成按 grid/rank 分组的 anchor 对：
-    记下 collective instance rank-order evidence is invalid
-    不记成 call order，也不记成 missing a rank
-若其中某个 anchor 解不开或落到两个 op 上：
-    记下 collective instance anchor does not resolve
-
 func.walk 只用来发现 collective。
 orderedSequences 和 orderedRankStreams 都按 s2c2.hb_d_rank_order
 里该 grid、该 rank 的偏序排列。
 只有这道证据定不了所需先后，或各 rank 上已经定下的先后互相矛盾，才报调用顺序不清。
 walk 顺序、线性扩展平局和整图 reaches 不能单独制造这个故障，也不能用来通过它。
 无 anchor 且缺少这道证据时，需要比序就记下调用顺序不清，不得静默接受。
+载体已判定损坏或其中 anchor 已判定解不开时，不再用这份属性比序，也不另记 call order。
 
 对每个 grid：
-  用 s2c2.hb_d_rank_order 比较各 rank 上已对应的调用
+  若 s2c2.hb_d_rank_order 已判定损坏，或其中 anchor 已判定解不开：
+      跳过跨 key 比序
+  否则用 s2c2.hb_d_rank_order 比较各 rank 上已对应的调用
   不得按下标截断混合流，也不得只比前缀
   同一 membershipKey 两边已定序次数相同：
       该 key 的第 i 次互相对应
@@ -218,7 +231,9 @@ walk 顺序、线性扩展平局和整图 reaches 不能单独制造这个故障
   若每个 rank 都有贡献，但次数不同：
       记下 collective instance has an extra participant
       次数不同本身不是顺序对不齐
-  若已定序的同 key 贡献先后不一致，或有贡献但定不了序：
+  若载体已判定损坏，或其中 anchor 已判定解不开：
+      不因 orderedSequences 为空再记 call order
+  否则若已定序的同 key 贡献先后不一致，或有贡献但定不了序：
       记下 collective instance call order does not match
       序列更长或更短不单独构成这一条
   完整性用 observedParticipants
@@ -287,7 +302,7 @@ Sync 和 async 调用同一个 `revalidateParticipants`。模式只影响顺序�
 | `s2c2.hb_d_rank_order` 在，但读不成按 grid/rank 分组的 anchor 对，或组里的 grid、rank 对不上 | `collective instance rank-order evidence is invalid` | 没有。这是拟议载体损坏，不是 call order |
 | 情形甲：某个 `(global, sharding)` localize 组没有覆盖 `0 .. N-1`，并且这个组没有对应的 membershipKey，或者函数里没有 v0 collective。记下的 localize anchor 解不开，也是这一句。情形乙不走这一句 | `missing mesh rank` | 有。源检查的 `checkLocalizeGroups` 会发。localize anchor 解不开时，今天误用 `collective drops a participant` |
 
-优先级与第 2 节相同，只报第一条：操作数不是本 rank 的 local tensor，然后 mesh 符号不一致，然后 rank 越界，然后 missing（`collective instance is missing a rank`），然后 localize 缺失（`missing mesh rank`），然后 `duplicate mesh rank`，然后调用顺序，然后 extra（`collective instance has an extra participant`），然后结果 pack 缺失，然后结果身份不一致（`collective instance result identity does not match`），然后 `collective instance rank-order evidence is invalid`，最后是 `collective instance anchor does not resolve`。不得先报 `duplicate mesh rank`、调用顺序或 extra，从而盖住操作数、mesh 符号、rank 越界或 missing。调用顺序先于 extra，不得用次数差盖住 `collective instance call order does not match`。调用顺序无法确定，不得变成假的 missing 或假的 extra。missing 只在 `observedParticipants` 真的少一个有贡献的 rank 时成立。extra 只在 `size(observedContributions)` 不同时成立。缺 rank 优先于多一次调用，也优先于结果 pack 缺失、结果身份、顺序证据损坏和 anchor 对应失败，因为验收的是不完整。真实缺贡献优先于 `missing mesh rank`。collective 还在而结果 pack 不在时，用 `collective drops a participant`。结果 pack 都在且对象不一致时，才用 `collective instance result identity does not match`。`s2c2.hb_d_rank_order` 缺失且需要比序时，用 call order，不用损坏这一句。anchor 解不开不占用 missing 这一句。
+优先级与第 2 节相同，只报第一条：操作数不是本 rank 的 local tensor，然后 mesh 符号不一致，然后 rank 越界，然后 missing（`collective instance is missing a rank`），然后 localize 缺失（`missing mesh rank`），然后 `duplicate mesh rank`，然后调用顺序，然后 extra（`collective instance has an extra participant`），然后结果 pack 缺失，然后结果身份不一致（`collective instance result identity does not match`），然后 `collective instance rank-order evidence is invalid`，最后是 `collective instance anchor does not resolve`。不得先报 `duplicate mesh rank`、调用顺序或 extra，从而盖住操作数、mesh 符号、rank 越界或 missing。调用顺序先于 extra，不得用次数差盖住 `collective instance call order does not match`。调用顺序无法确定，不得变成假的 missing 或假的 extra。missing 只在 `observedParticipants` 真的少一个有贡献的 rank 时成立。extra 只在 `size(observedContributions)` 不同时成立。缺 rank 优先于多一次调用，也优先于结果 pack 缺失、结果身份、顺序证据损坏和 anchor 对应失败，因为验收的是不完整。真实缺贡献优先于 `missing mesh rank`。collective 还在而结果 pack 不在时，用 `collective drops a participant`。结果 pack 都在且对象不一致时，才用 `collective instance result identity does not match`。`s2c2.hb_d_rank_order` 缺失且需要比序时，用 call order，不用损坏这一句。属性损坏时只记 `collective instance rank-order evidence is invalid`，不得因为这份坏属性读不出先后，再记一条 call order 把损坏盖住。`s2c2.hb_d_rank_order` 里的 anchor 解不开时，只记 `collective instance anchor does not resolve`，同样不得改记成 call order。若同时还有更高优先级故障，仍先报那一条。anchor 解不开不占用 missing 这一句。
 
 `missing mesh rank` 可以独立成为首报，条件是没有更高优先级的已记下故障。情形甲：某个 `(global, sharding)` localize 组没有覆盖该网格的 `0 .. N-1`，并且这个组没有对应的 membershipKey，或者函数里没有任何 v0 collective。这时重建不发明 missing a rank。有 anchor 时记下的 localize anchor 解不开，也用这一句。情形乙：已经有 membershipKey，某个 rank 的 `observedContributions` 为空。这是真实缺贡献，先报 `collective instance is missing a rank`，即使同一 rank 的 localize 也缺。每个已出现的 membershipKey 都已经齐，而另一个没有 collective 的 localize 组仍缺 rank 时，仍可单独报 `missing mesh rank`。
 
